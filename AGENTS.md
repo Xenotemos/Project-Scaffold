@@ -38,3 +38,25 @@
 - Default to the Codex CLI bash flow (`/mnt/c/...` paths, `ls`, `sed`, `python <<'PY'`) to mirror existing diagnostics scripts and avoid Windows path quirks.
 - When Windows tooling is required (e.g., `.ps1` helpers), invoke PowerShell explicitly via `powershell.exe -Command "..."` from bash; otherwise stay in bash for consistency.
 - Prefer `rg`, `python - <<'PY'`, and `pytest` via the virtualenv (`.\.venv-win\Scripts\python.exe`) to keep analysis, edits, and tests aligned with current workflows.
+
+## Cursor Cloud specific instructions
+
+### Running the application
+- Start the FastAPI server with optional LLM backends disabled for heuristic-only mode:
+  ```
+  LLAMA_DISABLE=1 AFFECT_SIDECAR_DISABLE=1 LIVING_AUTO_TELEMETRY=0 python3 -m uvicorn main:app --host 0.0.0.0 --port 8000
+  ```
+- The app serves a chat UI at `http://localhost:8000` and a health check at `/ping`.
+- Without a local llama.cpp server or remote LLM endpoint, the app falls back to heuristic replies — this is the expected behavior in Cloud Agent environments.
+- `config/settings.json` references Windows-specific paths for `llama_server_bin` and `llama_model_path`; these are safely ignored when `LLAMA_DISABLE=1` is set.
+
+### Testing
+- Run tests with `python3 -m pytest` from the workspace root.
+- One pre-existing test failure exists in `tests/test_affect_integration_flags.py::test_sampling_policy_blend_modifies_sampling` (unpacking mismatch with `_prepare_chat_request` return value) — this is not caused by environment setup.
+
+### Key environment variables for Cloud Agent
+| Variable | Recommended Value | Purpose |
+|---|---|---|
+| `LLAMA_DISABLE` | `1` | Skip local llama engine (no GGUF model available) |
+| `AFFECT_SIDECAR_DISABLE` | `1` | Use heuristic affect classifier |
+| `LIVING_AUTO_TELEMETRY` | `0` | Disable auto-launch of telemetry subprocess |
