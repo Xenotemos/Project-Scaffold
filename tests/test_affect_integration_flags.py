@@ -26,11 +26,11 @@ class AffectIntegrationFlagTests(unittest.TestCase):
         message = "Explore this idea for a moment."
         self.main.state_engine._trait_snapshot = TraitSnapshot(steadiness=0.4, curiosity=0.9, warmth=0.1, tension=-0.2)
         self.main.AFFECT_SAMPLING_PREVIEW_ENABLED = False
-        _, _, _, baseline_sampling, _ = self.main._prepare_chat_request(message)
+        _, _, _, baseline_sampling, _, _ = self.main._prepare_chat_request(message)
 
         self.main.AFFECT_SAMPLING_PREVIEW_ENABLED = True
         self.main.state_engine._trait_snapshot = TraitSnapshot(steadiness=0.4, curiosity=0.9, warmth=0.1, tension=-0.2)
-        context, _, _, blended_sampling, _ = self.main._prepare_chat_request(message)
+        context, _, _, blended_sampling, _, _ = self.main._prepare_chat_request(message)
 
         self.assertIn("sampling_policy_preview", context)
         self.assertNotAlmostEqual(baseline_sampling["temperature"], blended_sampling["temperature"])

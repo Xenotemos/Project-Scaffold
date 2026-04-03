@@ -111,8 +111,12 @@ from app.controller import (
     gather_active_tags,
     run_controller_policy,
 )
+from app.boot_sequence import BootManifest, run_boot_sequence
+from app.aux_mnt import AuxiliaryMonitor, AuxReport
+from app.opt_mnt import OperationalMonitor, OperationalReport
 
 TELEMETRY_INTERVAL_SECONDS = float(os.getenv("TELEMETRY_REFRESH_SECONDS", "1.0"))
+AUX_MNT_INTERVAL_SECONDS = float(os.getenv("AUX_MNT_INTERVAL_SECONDS", "10.0"))
 
 app = FastAPI(title="Living AI Project")
 state_engine = StateEngine()
@@ -184,6 +188,14 @@ HORMONE_STYLE_MAP: dict[str, list[dict[str, Any]]] = copy.deepcopy(DEFAULT_HORMO
 AFFECT_CONTEXT_MAX_TURNS = 8
 AFFECT_CONTEXT_DECAY_K = float(os.getenv("AFFECT_CONTEXT_DECAY_K", "0.35"))
 AFFECT_CONTEXT_SNIPPET_CHARS = int(os.getenv("AFFECT_CONTEXT_SNIPPET_CHARS", "220"))
+
+# ---- Boot / Monitor state ---- #
+boot_manifest: BootManifest | None = None
+aux_monitor = AuxiliaryMonitor(BASE_DIR)
+opt_monitor = OperationalMonitor(BASE_DIR)
+last_aux_report: AuxReport | None = None
+last_opt_report: OperationalReport | None = None
+aux_mnt_task: asyncio.Task[None] | None = None
 
 
 def _refresh_settings() -> None:
@@ -1057,10 +1069,48 @@ async def _stop_telemetry_monitor() -> None:
     telemetry_process = None
 
 
+async def _run_aux_mnt_loop() -> None:
+    """Background loop: run auxMNT + optMNT on a fixed cadence."""
+    global last_aux_report, last_opt_report
+    await asyncio.sleep(2.0)  # let first tick settle
+    while True:
+        try:
+            telem_snap = compose_live_status(
+                state_engine=state_engine,
+                runtime_state=runtime_state,
+                model_alias=LLAMA_MODEL_ALIAS,
+                local_llama_available=local_llama_engine is not None,
+                affect_head_snapshot=runtime_state.last_affect_head_snapshot,
+            )
+            manifest_dict = boot_manifest.summary_dict() if boot_manifest else None
+            aux = aux_monitor.run(
+                state_engine=state_engine,
+                runtime_state=runtime_state,
+                telemetry_snapshot=telem_snap,
+                boot_manifest=manifest_dict,
+            )
+            last_aux_report = aux
+            opt = opt_monitor.evaluate(
+                aux,
+                boot_manifest=manifest_dict,
+                session_id=runtime_state.session_counter,
+            )
+            last_opt_report = opt
+        except Exception as exc:
+            logger.debug("auxMNT/optMNT cycle error: %s", exc)
+        await asyncio.sleep(max(2.0, AUX_MNT_INTERVAL_SECONDS))
+
+
 @app.on_event("startup")
 async def start_background_tasks() -> None:
     """Initialize the background state update loop when the app starts."""
-    global update_task
+    global update_task, boot_manifest, aux_mnt_task
+
+    # ---- Aerospace-grade boot sequence ---- #
+    logger.info("Running boot sequence...")
+    boot_manifest = run_boot_sequence(BASE_DIR)
+    logger.info("Boot outcome: %s (%.1f ms)", boot_manifest.outcome, boot_manifest.total_elapsed_ms)
+
     if update_task is None or update_task.done():
         update_task = asyncio.create_task(run_state_updates())
     await _configure_clients()
@@ -1085,11 +1135,23 @@ async def start_background_tasks() -> None:
     _ensure_affect_head_console()
     await _ensure_telemetry_monitor()
 
+    # ---- Start auxMNT/optMNT background loop ---- #
+    if aux_mnt_task is None or aux_mnt_task.done():
+        aux_mnt_task = asyncio.create_task(_run_aux_mnt_loop())
+    logger.info("auxMNT/optMNT monitoring loop started")
+
 
 @app.on_event("shutdown")
 async def stop_background_tasks() -> None:
     """Cancel the background update loop when the app stops."""
-    global update_task, affect_head_console
+    global update_task, affect_head_console, aux_mnt_task
+    if aux_mnt_task is not None:
+        aux_mnt_task.cancel()
+        try:
+            await aux_mnt_task
+        except asyncio.CancelledError:
+            pass
+        aux_mnt_task = None
     if update_task is not None:
         update_task.cancel()
         try:
@@ -1179,6 +1241,30 @@ async def telemetry_stream() -> StreamingResponse:
             return
 
     return StreamingResponse(event_generator(), media_type="text/event-stream")
+
+
+@app.get("/telemetry/boot")
+async def telemetry_boot() -> dict[str, Any]:
+    """Expose the boot manifest for the most recent startup."""
+    if boot_manifest is None:
+        return {"status": "no_boot_manifest"}
+    return boot_manifest.summary_dict()
+
+
+@app.get("/telemetry/aux_mnt")
+async def telemetry_aux_mnt() -> dict[str, Any]:
+    """Return the latest auxMNT diagnostic report."""
+    if last_aux_report is None:
+        return {"status": "awaiting_first_cycle"}
+    return last_aux_report.summary_dict()
+
+
+@app.get("/telemetry/opt_mnt")
+async def telemetry_opt_mnt() -> dict[str, Any]:
+    """Return the latest optMNT operational report."""
+    if last_opt_report is None:
+        return {"status": "awaiting_first_cycle"}
+    return last_opt_report.summary_dict()
 
 
 def _build_affect_context() -> dict[str, Any]:
